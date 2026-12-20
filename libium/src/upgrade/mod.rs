@@ -7,6 +7,7 @@ use crate::{
         filters::ReleaseChannel,
         structs::{ModIdentifier, ModLoader},
     },
+    hangar::{self, VersionChannel},
     iter_ext::IterExt as _,
     modpack::modrinth::structs::ModpackFile as ModpackModFile,
     version_ext::VersionExt,
@@ -190,6 +191,109 @@ pub fn from_mr_version(version: MRVersion) -> (Metadata, DownloadData) {
                 .collect_vec(),
         },
     )
+}
+
+fn from_hangar_channel(channel: &VersionChannel) -> ReleaseChannel {
+    let name = channel.name.to_ascii_lowercase();
+    if name.contains("alpha") {
+        ReleaseChannel::Alpha
+    } else if name.contains("beta")
+        || name.contains("snapshot")
+        || name.contains("dev")
+        || channel
+            .flags
+            .iter()
+            .any(|flag| flag.eq_ignore_ascii_case("UNSTABLE"))
+    {
+        ReleaseChannel::Beta
+    } else {
+        ReleaseChannel::Release
+    }
+}
+
+pub fn from_hangar_version(
+    version: hangar::Version,
+    platform: &str,
+) -> std::result::Result<(Metadata, DownloadData), hangar::Error> {
+    let download =
+        version
+            .downloads
+            .get(platform)
+            .ok_or_else(|| hangar::Error::MissingDownload {
+                platform: platform.to_string(),
+                version: version.name.clone(),
+            })?;
+    let url = download
+        .download_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .or_else(|| {
+            download
+                .external_url
+                .as_deref()
+                .filter(|url| !url.is_empty())
+        })
+        .ok_or_else(|| hangar::Error::MissingDownloadUrl {
+            platform: platform.to_string(),
+            version: version.name.clone(),
+        })?;
+    let download_url =
+        Url::parse(url).map_err(|e| hangar::Error::InvalidUrl(format!("{url}: {e}")))?;
+    let filename = download
+        .file_info
+        .as_ref()
+        .map(|file_info| file_info.name.clone())
+        .or_else(|| {
+            download_url
+                .path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "plugin.jar".to_string());
+    let length = download
+        .file_info
+        .as_ref()
+        .and_then(|file_info| usize::try_from(file_info.size_bytes).ok())
+        .unwrap_or(0);
+
+    let dependencies = version
+        .plugin_dependencies
+        .get(platform)
+        .into_iter()
+        .flatten()
+        .filter(|dependency| {
+            dependency.required
+                && dependency.external_url.is_none()
+                && dependency.project_id.is_some_and(|id| id > 0)
+        })
+        .filter_map(|dependency| {
+            dependency
+                .project_id
+                .map(|id| ModIdentifier::HangarProject(id.to_string(), None))
+        })
+        .collect_vec();
+
+    Ok((
+        Metadata {
+            title: version.name.clone(),
+            description: version.description.unwrap_or_default(),
+            filename: filename.clone(),
+            channel: from_hangar_channel(&version.channel),
+            loaders: vec![ModLoader::Velocity],
+            game_versions: version
+                .platform_dependencies
+                .get(platform)
+                .cloned()
+                .unwrap_or_default(),
+        },
+        DownloadData {
+            download_url,
+            output: filename.into(),
+            length,
+            dependencies,
+            conflicts: Vec::new(),
+        },
+    ))
 }
 
 pub fn from_modpack_file(file: ModpackModFile) -> DownloadData {

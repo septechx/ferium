@@ -1,5 +1,6 @@
 pub mod add;
 pub mod config;
+pub mod hangar;
 pub mod iter_ext;
 pub mod modpack;
 pub mod scan;
@@ -34,6 +35,8 @@ pub static MODRINTH_API: LazyLock<ferinth::Ferinth<()>> = LazyLock::new(|| {
         Some("Discord: therookiecoder"),
     )
 });
+
+pub static HANGAR_API: LazyLock<hangar::Hangar> = LazyLock::new(hangar::Hangar::new);
 
 pub static BASE_DIRS: LazyLock<BaseDirs> =
     LazyLock::new(|| BaseDirs::new().expect("Could not get OS specific directories"));

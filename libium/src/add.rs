@@ -3,9 +3,10 @@ use crate::{
         filters::{Filter, ReleaseChannel},
         structs::{ModIdentifier, ModLoader, Profile},
     },
+    hangar,
     iter_ext::IterExt as _,
-    upgrade::{check, Metadata},
-    CURSEFORGE_API, GITHUB_API, MODRINTH_API,
+    upgrade::{check, from_hangar_version, mod_downloadable::FetchLatestHangarError, Metadata},
+    CURSEFORGE_API, GITHUB_API, HANGAR_API, MODRINTH_API,
 };
 use serde::Deserialize;
 use std::{collections::HashMap, str::FromStr};
@@ -26,6 +27,8 @@ pub enum Error {
     DoesNotExist,
     #[error("The project is not a mod")]
     NotAMod,
+    #[error("The project does not support Velocity")]
+    NotVelocityPlugin,
     #[error("The specified version pin does not exist for this mod")]
     IncorrectVersionPin,
     #[error("The identifier provided is not in the correct format")]
@@ -38,6 +41,8 @@ pub enum Error {
     ModrinthError(#[from] ferinth::Error),
     #[error("CurseForge: {0}")]
     CurseForgeError(#[from] furse::Error),
+    #[error("Hangar: {0}")]
+    HangarError(#[from] hangar::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -88,7 +93,120 @@ struct ReleaseAsset {
     name: String,
 }
 
+const HANGAR_URL_PREFIXES: [&str; 3] = [
+    "https://hangar.papermc.io/",
+    "http://hangar.papermc.io/",
+    "hangar.papermc.io/",
+];
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                decoded.push(high * 16 + low);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn parse_hangar_id(input: &str) -> Result<ModIdentifier> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(Error::InvalidIdentifier);
+    }
+
+    let mut input = input;
+    let mut is_url = false;
+    for prefix in HANGAR_URL_PREFIXES {
+        if input
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        {
+            input = &input[prefix.len()..];
+            input = input.split(['?', '#']).next().unwrap_or(input);
+            is_url = true;
+            break;
+        }
+    }
+
+    let (path, colon_pin) = match input.split_once(':') {
+        Some((project, pin)) => {
+            if project.is_empty() || pin.is_empty() {
+                return Err(Error::InvalidIdentifier);
+            }
+            (project, Some(pin))
+        }
+        None => (input, None),
+    };
+
+    let had_trailing_slash = path.ends_with('/');
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let segments = path.split('/').collect_vec();
+    if had_trailing_slash && segments.len() == 1 {
+        return Err(Error::InvalidIdentifier);
+    }
+    let (slug, path_pin) = match segments.as_slice() {
+        [slug] => (*slug, None),
+        [_, slug] => (*slug, None),
+        [_, slug, "versions", version] => (*slug, Some(*version)),
+        _ => return Err(Error::InvalidIdentifier),
+    };
+
+    let slug = if is_url {
+        percent_decode(slug)
+    } else {
+        slug.to_string()
+    };
+    let pin = match (colon_pin, path_pin) {
+        (Some(pin), None) | (None, Some(pin)) => Some(if is_url {
+            percent_decode(pin)
+        } else {
+            pin.to_string()
+        }),
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err(Error::InvalidIdentifier),
+    };
+
+    if slug.is_empty()
+        || slug.chars().any(char::is_whitespace)
+        || pin.as_deref().is_some_and(str::is_empty)
+    {
+        return Err(Error::InvalidIdentifier);
+    }
+    Ok(ModIdentifier::HangarProject(slug, pin))
+}
+
 pub fn parse_id(id: String) -> Result<ModIdentifier> {
+    let trimmed = id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["hangar:", "hg:"] {
+        if lower.starts_with(prefix) {
+            return parse_hangar_id(&trimmed[prefix.len()..]);
+        }
+    }
+    for prefix in HANGAR_URL_PREFIXES {
+        if lower.starts_with(prefix) {
+            return parse_hangar_id(trimmed);
+        }
+    }
+
     let split = id.split(':').collect_vec();
     let (id, pin) = match split.as_slice() {
         [id, pin] => (id, Some(pin)),
@@ -147,6 +265,8 @@ pub async fn add(
     let mut gh_repo_ids = Vec::new();
     let mut gh_asset_ids = Vec::new();
 
+    let mut hangar_projects = Vec::new();
+
     let mut errors = Vec::new();
 
     for id in identifiers {
@@ -162,6 +282,9 @@ pub async fn add(
             ModIdentifier::GitHubRepository(p, v) => {
                 gh_repo_ids.push(p);
                 gh_asset_ids.push(v);
+            }
+            ModIdentifier::HangarProject(p, v) => {
+                hangar_projects.push((p, v));
             }
         }
     }
@@ -519,5 +642,160 @@ pub async fn add(
         }
     }
 
+    for (project_slug, pin) in hangar_projects {
+        let project = match HANGAR_API.get_project(&project_slug).await {
+            Ok(project) => project,
+            Err(hangar::Error::ProjectNotFound(_)) => {
+                errors.push((project_slug, Error::DoesNotExist));
+                continue;
+            }
+            Err(err) => {
+                errors.push((project_slug, Error::HangarError(err)));
+                continue;
+            }
+        };
+
+        let res = 'hangar_check: {
+            let identifier =
+                ModIdentifier::HangarProject(project.namespace.slug.clone(), pin.clone());
+
+            if profile.mods.iter().any(|mod_| {
+                mod_.name.eq_ignore_ascii_case(&project.name)
+                    || mod_.identifier.is_same_as(&identifier)
+            }) {
+                break 'hangar_check Err(Error::AlreadyAdded);
+            }
+
+            if !project.supports_platform(hangar::VELOCITY_PLATFORM) {
+                break 'hangar_check Err(Error::NotVelocityPlugin);
+            }
+
+            if let Some(pin) = &pin {
+                let version = match HANGAR_API.get_version(&project.namespace.slug, pin).await {
+                    Ok(version) => version,
+                    Err(hangar::Error::VersionNotFound(_)) => {
+                        break 'hangar_check Err(Error::IncorrectVersionPin);
+                    }
+                    Err(err) => break 'hangar_check Err(Error::HangarError(err)),
+                };
+                if version.project_id != project.id {
+                    break 'hangar_check Err(Error::IncorrectVersionPin);
+                }
+                match from_hangar_version(version, hangar::VELOCITY_PLATFORM) {
+                    Ok(_) => {}
+                    Err(
+                        hangar::Error::MissingDownload { .. }
+                        | hangar::Error::MissingDownloadUrl { .. },
+                    ) => break 'hangar_check Err(Error::IncorrectVersionPin),
+                    Err(err) => break 'hangar_check Err(Error::HangarError(err)),
+                }
+            } else if perform_checks {
+                let compatibility_filters = if override_profile {
+                    filters.clone()
+                } else {
+                    [profile.filters.clone(), filters.clone()].concat()
+                }
+                .into_iter()
+                .filter(|filter| {
+                    matches!(filter, Filter::ModLoaderAny(_) | Filter::ModLoaderPrefer(_))
+                })
+                .collect_vec();
+                match crate::upgrade::mod_downloadable::fetch_latest_hangar(
+                    &project.namespace.slug,
+                    compatibility_filters,
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(FetchLatestHangarError::Hangar(err)) => {
+                        break 'hangar_check Err(Error::HangarError(err));
+                    }
+                    Err(FetchLatestHangarError::Check(err)) => {
+                        break 'hangar_check Err(Error::Incompatible(err));
+                    }
+                }
+            }
+
+            profile.push_mod(
+                project.name.trim().to_string(),
+                identifier.clone(),
+                project.namespace.slug.clone(),
+                override_profile,
+                filters.clone(),
+            );
+
+            Ok(identifier)
+        };
+        match res {
+            Ok(id) => success_names.push((project.name, id)),
+            Err(err) => errors.push((project.namespace.slug, err)),
+        }
+    }
+
     Ok((success_names, errors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hangar_identifiers() {
+        assert_eq!(
+            parse_id("hangar:ViaVersion".to_string()).ok(),
+            Some(ModIdentifier::HangarProject("ViaVersion".to_string(), None))
+        );
+        assert_eq!(
+            parse_id("hg:florium-filter:1.0".to_string()).ok(),
+            Some(ModIdentifier::HangarProject(
+                "florium-filter".to_string(),
+                Some("1.0".to_string()),
+            ))
+        );
+        assert_eq!(
+            parse_id("HANGAR:ViaVersion/ViaVersion".to_string()).ok(),
+            Some(ModIdentifier::HangarProject("ViaVersion".to_string(), None))
+        );
+        assert_eq!(
+            parse_id("https://hangar.papermc.io/ViaVersion/ViaVersion/".to_string()).ok(),
+            Some(ModIdentifier::HangarProject("ViaVersion".to_string(), None))
+        );
+        assert_eq!(
+            parse_id("https://hangar.papermc.io/ViaVersion/ViaVersion/versions/5.13.3-SNAPSHOT%2B1171?platform=VELOCITY".to_string()).ok(),
+            Some(ModIdentifier::HangarProject(
+                "ViaVersion".to_string(),
+                Some("5.13.3-SNAPSHOT+1171".to_string()),
+            ))
+        );
+        assert_eq!(
+            parse_id("hangar.papermc.io/A248/LibertyBans:1.2.0-M1".to_string()).ok(),
+            Some(ModIdentifier::HangarProject(
+                "LibertyBans".to_string(),
+                Some("1.2.0-M1".to_string()),
+            ))
+        );
+        assert!(parse_id("hangar:".to_string()).is_err());
+        assert!(parse_id("hangar:owner/".to_string()).is_err());
+        assert!(parse_id("hangar:owner/project/versions".to_string()).is_err());
+        assert!(parse_id("hangar:owner/project/extra".to_string()).is_err());
+    }
+
+    #[test]
+    fn parse_non_hangar_identifiers() {
+        assert_eq!(
+            parse_id("sodium".to_string()).ok(),
+            Some(ModIdentifier::ModrinthProject("sodium".to_string(), None))
+        );
+        assert_eq!(
+            parse_id("123456".to_string()).ok(),
+            Some(ModIdentifier::CurseForgeProject(123456, None))
+        );
+        assert_eq!(
+            parse_id("owner/repo".to_string()).ok(),
+            Some(ModIdentifier::GitHubRepository(
+                ("owner".to_string(), "repo".to_string()),
+                None,
+            ))
+        );
+    }
 }

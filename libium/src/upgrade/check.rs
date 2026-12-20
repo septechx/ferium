@@ -166,40 +166,36 @@ pub async fn select_latest(
     // Intersect all the index_sets by folding the HashSet::intersection method
     // Ref: https://www.reddit.com/r/rust/comments/5v35l6/intersection_of_more_than_two_sets
     // Here we're getting the non-ModLoaderPrefer indices first
-    let final_indices = filter_results
-        .next()
-        .map(|set_1| {
+    let mut final_indices = filter_results.next().map_or_else(
+        || {
+            download_files
+                .clone()
+                .enumerate()
+                .map(|(i, _)| i)
+                .collect_hashset()
+        },
+        |set_1| {
             filter_results.fold(set_1, |set_a, set_b| {
                 set_a.intersection(&set_b).copied().collect_hashset()
             })
-        })
-        .unwrap_or_default();
+        },
+    );
 
-    let download_files = download_files.into_iter().enumerate().filter_map(|(i, f)| {
-        if final_indices.contains(&i) {
-            Some((i, f))
-        } else {
-            None
-        }
-    });
+    let candidate_downloads = download_files
+        .enumerate()
+        .filter(|(i, _)| final_indices.contains(i))
+        .collect_vec();
 
-    let mut filter_results = vec![];
     for (filter, _) in run_last {
-        filter_results.push(filter.filter(download_files.clone()).await?)
+        let indices = filter.filter(candidate_downloads.iter().copied()).await?;
+        final_indices = final_indices
+            .intersection(&indices)
+            .copied()
+            .collect_hashset();
     }
-    let mut filter_results = filter_results.into_iter();
 
-    let final_index = filter_results
-        .next()
-        .and_then(|set_1| {
-            filter_results
-                .fold(set_1, |set_a, set_b| {
-                    set_a.intersection(&set_b).copied().collect_hashset()
-                })
-                .into_iter()
-                .min()
-        })
-        .ok_or(Error::IntersectFailure)?;
-
-    Ok(final_index)
+    final_indices
+        .into_iter()
+        .min()
+        .ok_or(Error::IntersectFailure)
 }

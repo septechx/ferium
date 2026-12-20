@@ -1,6 +1,6 @@
 use super::{
-    from_gh_asset, from_gh_releases, from_mr_version, try_from_cf_file, DistributionDeniedError,
-    DownloadData,
+    from_gh_asset, from_gh_releases, from_hangar_version, from_mr_version, try_from_cf_file,
+    DistributionDeniedError, DownloadData, Metadata,
 };
 use crate::{
     config::{
@@ -8,7 +8,7 @@ use crate::{
         structs::{Mod, ModIdentifier},
     },
     iter_ext::IterExt as _,
-    CURSEFORGE_API, GITHUB_API, MODRINTH_API,
+    CURSEFORGE_API, GITHUB_API, HANGAR_API, MODRINTH_API,
 };
 use std::cmp::Reverse;
 
@@ -25,8 +25,86 @@ pub enum Error {
     CurseForgeError(#[from] furse::Error),
     #[error("GitHub: {0:#?}")]
     GitHubError(#[from] octocrab::Error),
+    #[error("Hangar: {0}")]
+    HangarError(#[from] crate::hangar::Error),
 }
 type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FetchLatestHangarError {
+    #[error(transparent)]
+    Hangar(#[from] crate::hangar::Error),
+    #[error(transparent)]
+    Check(#[from] super::check::Error),
+}
+
+/// Fetches the latest Hangar version for `project` that passes `filters`.
+///
+/// Hangar versions are not tied to a Minecraft version, so game version filters are ignored.
+/// Versions are requested in pages and the first page with a compatible version is used.
+pub(crate) async fn fetch_latest_hangar(
+    project: &str,
+    filters: Vec<Filter>,
+) -> std::result::Result<(Metadata, DownloadData), FetchLatestHangarError> {
+    let filters = filters
+        .into_iter()
+        .filter(|filter| {
+            !matches!(
+                filter,
+                Filter::GameVersionStrict(_) | Filter::GameVersionMinor(_)
+            )
+        })
+        .collect_vec();
+
+    const LIMIT: usize = 25;
+    let mut offset = 0;
+    let mut last_error = super::check::Error::IntersectFailure;
+    loop {
+        let page = HANGAR_API
+            .get_versions_page(project, crate::hangar::VELOCITY_PLATFORM, offset, LIMIT)
+            .await?;
+        let page_len = page.result.len();
+        let mut downloads = Vec::with_capacity(page_len);
+        for version in page.result {
+            match from_hangar_version(version, crate::hangar::VELOCITY_PLATFORM) {
+                Ok(download) => downloads.push(download),
+                Err(
+                    crate::hangar::Error::MissingDownload { .. }
+                    | crate::hangar::Error::MissingDownloadUrl { .. },
+                ) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        if !downloads.is_empty() {
+            match super::check::select_latest(
+                downloads.iter().map(|(metadata, _)| metadata),
+                filters.clone(),
+            )
+            .await
+            {
+                Ok(index) => {
+                    return downloads
+                        .into_iter()
+                        .nth(index)
+                        .ok_or(super::check::Error::IntersectFailure.into());
+                }
+                Err(
+                    err @ (super::check::Error::FilterEmpty(_)
+                    | super::check::Error::IntersectFailure),
+                ) => {
+                    last_error = err;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        offset += page_len;
+        if page_len == 0 || offset as i64 >= page.pagination.count {
+            return Err(last_error.into());
+        }
+    }
+}
 
 impl Mod {
     pub async fn fetch_download_file(&self, profile_filters: Vec<Filter>) -> Result<DownloadData> {
@@ -50,6 +128,24 @@ impl Mod {
                     .find(|asset| &asset.node_id == pin)
                     .ok_or(Error::InvalidPinID)?,
             )),
+            ModIdentifier::HangarProject(project, Some(pin)) => {
+                let version = HANGAR_API.get_version(project, pin).await?;
+                Ok(from_hangar_version(version, crate::hangar::VELOCITY_PLATFORM)?.1)
+            }
+            ModIdentifier::HangarProject(project, None) => {
+                let filters = if self.override_filters {
+                    self.filters.clone()
+                } else {
+                    [profile_filters, self.filters.clone()].concat()
+                };
+                fetch_latest_hangar(project, filters)
+                    .await
+                    .map(|(_, download_data)| download_data)
+                    .map_err(|err| match err {
+                        FetchLatestHangarError::Hangar(err) => Error::HangarError(err),
+                        FetchLatestHangarError::Check(err) => Error::CheckError(err),
+                    })
+            }
             id => {
                 let download_files = match &id {
                     ModIdentifier::CurseForgeProject(id, None) => {

@@ -201,10 +201,12 @@ pub enum ConfigModIdentifier {
     CurseForgeProject(i32),
     ModrinthProject(String),
     GitHubRepository(String, String),
+    HangarProject(String),
 
     PinnedCurseForgeProject(i32, i32),
     PinnedModrinthProject(String, String),
     PinnedGitHubRepository((String, String), String),
+    PinnedHangarProject(String, String),
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
@@ -213,6 +215,7 @@ pub enum ModIdentifier {
     CurseForgeProject(i32, Option<i32>),
     ModrinthProject(String, Option<String>),
     GitHubRepository((String, String), Option<String>),
+    HangarProject(String, Option<String>),
 }
 
 impl From<ConfigModIdentifier> for ModIdentifier {
@@ -223,6 +226,7 @@ impl From<ConfigModIdentifier> for ModIdentifier {
             ConfigModIdentifier::GitHubRepository(o, r) => {
                 ModIdentifier::GitHubRepository((o, r), None)
             }
+            ConfigModIdentifier::HangarProject(p) => ModIdentifier::HangarProject(p, None),
             ConfigModIdentifier::PinnedCurseForgeProject(p, v) => {
                 ModIdentifier::CurseForgeProject(p, Some(v))
             }
@@ -231,6 +235,9 @@ impl From<ConfigModIdentifier> for ModIdentifier {
             }
             ConfigModIdentifier::PinnedGitHubRepository(p, v) => {
                 ModIdentifier::GitHubRepository(p, Some(v))
+            }
+            ConfigModIdentifier::PinnedHangarProject(p, v) => {
+                ModIdentifier::HangarProject(p, Some(v))
             }
         }
     }
@@ -244,6 +251,7 @@ impl From<ModIdentifier> for ConfigModIdentifier {
             ModIdentifier::GitHubRepository((o, r), None) => {
                 ConfigModIdentifier::GitHubRepository(o, r)
             }
+            ModIdentifier::HangarProject(p, None) => ConfigModIdentifier::HangarProject(p),
             ModIdentifier::CurseForgeProject(p, Some(v)) => {
                 ConfigModIdentifier::PinnedCurseForgeProject(p, v)
             }
@@ -252,6 +260,9 @@ impl From<ModIdentifier> for ConfigModIdentifier {
             }
             ModIdentifier::GitHubRepository(p, Some(v)) => {
                 ConfigModIdentifier::PinnedGitHubRepository(p, v)
+            }
+            ModIdentifier::HangarProject(p, Some(v)) => {
+                ConfigModIdentifier::PinnedHangarProject(p, v)
             }
         }
     }
@@ -263,6 +274,7 @@ impl ModIdentifier {
             (Self::CurseForgeProject(l0, _), Self::CurseForgeProject(r0, _)) => l0 == r0,
             (Self::ModrinthProject(l0, _), Self::ModrinthProject(r0, _)) => l0 == r0,
             (Self::GitHubRepository(l0, _), Self::GitHubRepository(r0, _)) => l0 == r0,
+            (Self::HangarProject(l0, _), Self::HangarProject(r0, _)) => l0.eq_ignore_ascii_case(r0),
             _ => false,
         }
     }
@@ -272,6 +284,7 @@ impl ModIdentifier {
             ModIdentifier::CurseForgeProject(id, _) => id.to_string(),
             ModIdentifier::ModrinthProject(id, _) => id.clone(),
             ModIdentifier::GitHubRepository((user, repo), _) => format!("{user}/{repo}"),
+            ModIdentifier::HangarProject(id, _) => id.clone(),
         }
     }
 }
